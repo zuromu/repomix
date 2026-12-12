@@ -253,12 +253,14 @@ export const searchFiles = async (
 
     // Start with configured include patterns
     let includePatterns = config.include.map((pattern) => escapeGlobPattern(pattern));
+    let hasExplicitFiles = false;
 
-    // If explicit files are provided, add them to include patterns
+    // If explicit files are provided, narrow them to the configured include patterns
     if (explicitFiles) {
       if (explicitFiles.length === 0) {
         logger.warn('[stdin mode] No files received from stdin. Will search all files matching include patterns.');
       } else {
+        hasExplicitFiles = true;
         logger.debug(`[stdin mode] Processing ${explicitFiles.length} explicit files`);
         logger.trace('[stdin mode] Explicit files (absolute):', explicitFiles);
 
@@ -269,16 +271,31 @@ export const searchFiles = async (
         });
 
         logger.trace('[stdin mode] Explicit files (relative, escaped):', relativePaths);
-        logger.trace('[stdin mode] Include patterns before merge:', includePatterns);
+        logger.trace('[stdin mode] Include patterns before narrowing:', includePatterns);
 
-        includePatterns = [...includePatterns, ...relativePaths];
+        if (includePatterns.length === 0) {
+          includePatterns = relativePaths;
+        } else {
+          // Adding the stdin paths to the include patterns would pack every file
+          // matching the configured include. Keep only the stdin paths that the
+          // include patterns allow, so stdin stays the source of the file list.
+          const configuredIncludePatterns = includePatterns;
+          includePatterns = relativePaths.filter((relativePath) =>
+            configuredIncludePatterns.some(
+              (pattern) =>
+                minimatch(relativePath, pattern, { dot: true }) ||
+                minimatch(relativePath, `${pattern}/**`, { dot: true }),
+            ),
+          );
+        }
 
-        logger.debug(`[stdin mode] Total include patterns after merge: ${includePatterns.length}`);
+        logger.debug(`[stdin mode] Total include patterns after narrowing: ${includePatterns.length}`);
       }
     }
 
-    // If no include patterns at all, default to all files
-    if (includePatterns.length === 0) {
+    // If no include patterns at all, default to all files (but not when stdin
+    // supplied paths that the include patterns filtered out)
+    if (includePatterns.length === 0 && !hasExplicitFiles) {
       includePatterns = ['**/*'];
     }
 

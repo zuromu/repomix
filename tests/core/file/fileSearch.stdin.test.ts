@@ -32,6 +32,21 @@ describe('fileSearch stdin paths', () => {
     expect(filePaths.sort()).toEqual(['root.ts', 'src/(routes)/page[1].ts', 'src/deep/module.ts']);
   });
 
+  it('narrows explicit files to the configured include patterns', async () => {
+    await writeFixture(tmpDir, {
+      'README.md': '# readme\n',
+      'src/a.ts': 'export {};\n',
+      'src/b.ts': 'export {};\n',
+    });
+    const config = createMockConfig({ cwd: tmpDir, include: ['src/**'] });
+
+    const outsideInclude = await searchFiles(tmpDir, config, [path.join(tmpDir, 'README.md')]);
+    expect(outsideInclude.filePaths).toEqual([]);
+
+    const insideInclude = await searchFiles(tmpDir, config, [path.join(tmpDir, 'src/a.ts')]);
+    expect(insideInclude.filePaths).toEqual(['src/a.ts']);
+  });
+
   (isWindows ? it.skip : it)('preserves literal backslashes in POSIX file names', async () => {
     await writeFixture(tmpDir, {
       'src/back\\slash.ts': 'export const literal = true;\n',
