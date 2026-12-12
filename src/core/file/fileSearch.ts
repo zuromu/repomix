@@ -241,11 +241,8 @@ export const searchFiles = async (
   }
 
   try {
-    const { adjustedIgnorePatterns, ignoreFilePatterns, deferredIgnorePatterns } = await prepareIgnoreContext(
-      rootDir,
-      config,
-      deps,
-    );
+    const { adjustedIgnorePatterns, ignoreFilePatterns, deferredIgnorePatterns, gitExcludeMatcher } =
+      await prepareIgnoreContext(rootDir, config, deps);
 
     logger.trace('Ignore patterns:', adjustedIgnorePatterns);
     logger.trace('Ignore file patterns:', ignoreFilePatterns);
@@ -330,6 +327,9 @@ export const searchFiles = async (
         }
       }
       filePaths = filterDeferredIgnoredFiles(files, deferredIgnorePatterns);
+      if (gitExcludeMatcher) {
+        filePaths = filePaths.filter((filePath) => !gitExcludeMatcher.isIgnored(filePath, false));
+      }
 
       const globbyElapsedTime = Date.now() - globbyStartTime;
       logger.debug(
@@ -337,7 +337,10 @@ export const searchFiles = async (
       );
 
       const filterStartTime = Date.now();
-      emptyDirPaths = await findEmptyDirectories(rootDir, directories, deps);
+      const visibleDirectories = gitExcludeMatcher
+        ? directories.filter((directory) => !gitExcludeMatcher.isIgnored(directory, true))
+        : directories;
+      emptyDirPaths = await findEmptyDirectories(rootDir, visibleDirectories, deps);
       const filterTime = Date.now() - filterStartTime;
       logger.debug(`[empty dirs] Filtered to ${emptyDirPaths.length} empty directories in ${filterTime}ms`);
     } else {
@@ -350,6 +353,9 @@ export const searchFiles = async (
           .catch(handleGlobbyError),
         deferredIgnorePatterns,
       );
+      if (gitExcludeMatcher) {
+        filePaths = filePaths.filter((filePath) => !gitExcludeMatcher.isIgnored(filePath, false));
+      }
 
       const globbyElapsedTime = Date.now() - globbyStartTime;
       logger.debug(`[globby] Completed in ${globbyElapsedTime}ms, found ${filePaths.length} files`);
@@ -450,6 +456,108 @@ export const gitExcludePatternToGlob = (pattern: string): string => {
   return name.includes('/') ? pattern : `**/${pattern}`;
 };
 
+interface GitIgnoreRule {
+  negated: boolean;
+  directoryOnly: boolean;
+  pattern: string;
+}
+
+export interface GitExcludeMatcher {
+  isIgnored: (relativePath: string, isDirectory?: boolean) => boolean;
+}
+
+// Git evaluates ignore files as an ordered rule list where the last matching rule wins and
+// `!` re-includes. The `ignore` option of globby/fast-glob is exclusion-only, so negations
+// cannot be expressed there. These rules follow gitignore(5): a pattern without a slash
+// matches at any depth, one with a slash is anchored at the worktree root, and a trailing
+// slash restricts it to directories.
+export const parseGitIgnoreRules = (lines: string[]): GitIgnoreRule[] => {
+  const rules: GitIgnoreRule[] = [];
+  for (const line of lines) {
+    let pattern = line;
+    let negated = false;
+    if (pattern.startsWith('!')) {
+      negated = true;
+      pattern = pattern.slice(1);
+    } else if (pattern.startsWith('\\!') || pattern.startsWith('\\#')) {
+      // An escaped leading `!` or `#` is a literal character, not a negation or comment.
+      pattern = pattern.slice(1);
+    }
+    if (!pattern) {
+      continue;
+    }
+    const directoryOnly = pattern.endsWith('/');
+    if (directoryOnly) {
+      pattern = pattern.slice(0, -1);
+    }
+    if (!pattern) {
+      continue;
+    }
+    let glob = pattern;
+    if (pattern.startsWith('/')) {
+      glob = pattern.slice(1);
+    } else if (!pattern.includes('/')) {
+      glob = `**/${pattern}`;
+    }
+    rules.push({ negated, directoryOnly, pattern: glob });
+  }
+  return rules;
+};
+
+const createGitIgnoreMatcher = (lines: string[]): GitExcludeMatcher => {
+  const rules = parseGitIgnoreRules(lines);
+
+  return {
+    isIgnored: (relativePath: string, isDirectory = false): boolean => {
+      const segments = toPosixPath(relativePath).split('/').filter(Boolean);
+      // Git cannot re-include anything below an excluded directory, so walk every
+      // ancestor: an ignored prefix ignores the whole subtree.
+      for (let i = 1; i <= segments.length; i++) {
+        const prefix = segments.slice(0, i).join('/');
+        const prefixIsDirectory = i < segments.length || isDirectory;
+        let ignored = false;
+        for (const rule of rules) {
+          if (rule.directoryOnly && !prefixIsDirectory) {
+            continue;
+          }
+          if (minimatch(prefix, rule.pattern, { dot: true })) {
+            ignored = !rule.negated;
+          }
+        }
+        if (ignored) {
+          return true;
+        }
+      }
+      return false;
+    },
+  };
+};
+
+// When .git/info/exclude contains a negation, the flat pattern list cannot express
+// `!` re-inclusion, so evaluate the file with Git's ordered rules after discovery
+// instead of pruning with a lossy list.
+const createGitExcludeMatcher = async (
+  rootDir: string,
+  config: RepomixConfigMerged,
+  deps: Pick<FileSearchDeps, 'readFile'>,
+): Promise<GitExcludeMatcher | null> => {
+  if (!config.ignore.useGitignore) {
+    return null;
+  }
+  try {
+    const excludeFileContent = await deps.readFile(path.join(rootDir, '.git', 'info', 'exclude'), 'utf8');
+    const excludePatterns = parseIgnoreContent(excludeFileContent);
+    // Git has no extglob, so every leading `!` here is a negation, `!(...)` included.
+    if (!excludePatterns.some((pattern) => pattern.startsWith('!'))) {
+      return null;
+    }
+    return createGitIgnoreMatcher(excludePatterns);
+  } catch (error) {
+    logger.trace('Could not read .git/info/exclude file:', error instanceof Error ? error.message : String(error));
+    return null;
+  }
+};
+
 /**
  * Prepares ignore context including patterns and file patterns with git worktree handling.
  * This logic is shared across searchFiles, listDirectories, and listFiles.
@@ -462,9 +570,16 @@ const prepareIgnoreContext = async (
   rootDir: string,
   config: RepomixConfigMerged,
   deps: FileSearchDeps,
-): Promise<{ adjustedIgnorePatterns: string[]; ignoreFilePatterns: string[]; deferredIgnorePatterns: string[] }> => {
+): Promise<{
+  adjustedIgnorePatterns: string[];
+  ignoreFilePatterns: string[];
+  deferredIgnorePatterns: string[];
+  gitExcludeMatcher: GitExcludeMatcher | null;
+}> => {
+  const gitExcludeMatcher = await createGitExcludeMatcher(rootDir, config, deps);
   const [ignorePatterns, ignoreFilePatterns] = await Promise.all([
-    getIgnorePatterns(rootDir, config, deps),
+    // The matcher takes over the exclude file, so keep it out of the lossy flat list.
+    getIgnorePatterns(rootDir, config, deps, { useGitExclude: gitExcludeMatcher === null }),
     getIgnoreFilePatterns(config),
   ]);
 
@@ -497,7 +612,7 @@ const prepareIgnoreContext = async (
     }
   }
 
-  return { adjustedIgnorePatterns, ignoreFilePatterns, deferredIgnorePatterns };
+  return { adjustedIgnorePatterns, ignoreFilePatterns, deferredIgnorePatterns, gitExcludeMatcher };
 };
 
 /**
@@ -547,6 +662,7 @@ export const getIgnorePatterns = async (
   rootDir: string,
   config: RepomixConfigMerged,
   deps: Pick<FileSearchDeps, 'readFile'> = defaultFileSearchDeps,
+  options: { useGitExclude?: boolean } = {},
 ): Promise<string[]> => {
   const ignorePatterns = new Set<string>();
 
@@ -595,7 +711,7 @@ export const getIgnorePatterns = async (
   }
 
   // Add patterns from .git/info/exclude if useGitignore is enabled
-  if (config.ignore.useGitignore) {
+  if (config.ignore.useGitignore && options.useGitExclude !== false) {
     // Read .git/info/exclude file
     const excludeFilePath = path.join(rootDir, '.git', 'info', 'exclude');
     try {
@@ -633,14 +749,20 @@ export const listDirectories = async (
   config: RepomixConfigMerged,
   deps: FileSearchDeps = defaultFileSearchDeps,
 ): Promise<string[]> => {
-  const { adjustedIgnorePatterns, ignoreFilePatterns } = await prepareIgnoreContext(rootDir, config, deps);
+  const { adjustedIgnorePatterns, ignoreFilePatterns, gitExcludeMatcher } = await prepareIgnoreContext(
+    rootDir,
+    config,
+    deps,
+  );
 
   const directories = await deps.globby(['**/*'], {
     ...createBaseGlobbyOptions(rootDir, config, adjustedIgnorePatterns, ignoreFilePatterns),
     onlyDirectories: true,
   });
 
-  return sortPaths(directories);
+  return sortPaths(
+    gitExcludeMatcher ? directories.filter((directory) => !gitExcludeMatcher.isIgnored(directory, true)) : directories,
+  );
 };
 
 /**
@@ -656,16 +778,15 @@ export const listFiles = async (
   config: RepomixConfigMerged,
   deps: FileSearchDeps = defaultFileSearchDeps,
 ): Promise<string[]> => {
-  const { adjustedIgnorePatterns, ignoreFilePatterns, deferredIgnorePatterns } = await prepareIgnoreContext(
-    rootDir,
-    config,
-    deps,
-  );
+  const { adjustedIgnorePatterns, ignoreFilePatterns, deferredIgnorePatterns, gitExcludeMatcher } =
+    await prepareIgnoreContext(rootDir, config, deps);
 
   const files = await deps.globby(['**/*'], {
     ...createBaseGlobbyOptions(rootDir, config, adjustedIgnorePatterns, ignoreFilePatterns),
     onlyFiles: true,
   });
 
-  return sortPaths(filterDeferredIgnoredFiles(files, deferredIgnorePatterns));
+  const visibleFiles = gitExcludeMatcher ? files.filter((file) => !gitExcludeMatcher.isIgnored(file, false)) : files;
+
+  return sortPaths(filterDeferredIgnoredFiles(visibleFiles, deferredIgnorePatterns));
 };

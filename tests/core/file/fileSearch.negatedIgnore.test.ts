@@ -65,7 +65,7 @@ describe('negated custom ignore patterns', () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
-  it('skips negations in .git/info/exclude and still applies the rest at any depth', async () => {
+  it('honours negations in .git/info/exclude and applies the rest at any depth', async () => {
     await writeFixture(tmpDir, {
       '.git/info/exclude': 'secret.txt\n!exclude-keep.txt\n',
       'secret.txt': 'x\n',
@@ -78,7 +78,37 @@ describe('negated custom ignore patterns', () => {
     const { filePaths } = await searchFiles(tmpDir, createMockConfig());
 
     expect(filePaths).toEqual(['sub/exclude-keep.txt', 'exclude-keep.txt']);
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn.mock.calls[0][0]).toContain('"!exclude-keep.txt"');
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('keeps re-included files from .git/info/exclude like .gitignore does', async () => {
+    await writeFixture(tmpDir, {
+      '.git/info/exclude': '*.log\n!important.log\n',
+      'a.log': 'x\n',
+      'important.log': 'x\n',
+      'nested/a.log': 'x\n',
+      'nested/important.log': 'x\n',
+      'src/index.ts': 'export {};\n',
+    });
+
+    const { filePaths } = await searchFiles(tmpDir, createMockConfig({ ignore: { useDefaultPatterns: false } }));
+
+    expect(filePaths.filter((filePath) => !filePath.startsWith('.git/')).sort()).toEqual([
+      'important.log',
+      'nested/important.log',
+      'src/index.ts',
+    ]);
+  });
+
+  it('does not re-include a file inside a directory excluded by .git/info/exclude', async () => {
+    await writeFixture(tmpDir, {
+      '.git/info/exclude': 'nested/\n!nested/keep.txt\n',
+      'nested/keep.txt': 'x\n',
+      'top.ts': 'export {};\n',
+    });
+
+    const { filePaths } = await searchFiles(tmpDir, createMockConfig());
+
+    expect(filePaths).toEqual(['top.ts']);
   });
 });
