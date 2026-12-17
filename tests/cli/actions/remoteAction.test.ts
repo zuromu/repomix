@@ -385,6 +385,32 @@ describe('remoteAction functions', () => {
       expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('--include "clients/client-ses/**"'));
     });
 
+    test('clones a /blob/ URL instead of packing HEAD from the archive', async () => {
+      const downloadGitHubArchiveMock = vi.fn(async () => {});
+      const execGitShallowCloneMock = vi.fn(async () => {});
+
+      await runRemoteAction('https://github.com/owner/repo/blob/develop/src/a.ts', {}, undefined, {
+        isGitInstalled: async () => true,
+        execGitShallowClone: execGitShallowCloneMock,
+        getRemoteRefs: async () => ['develop'],
+        runDefaultAction: async () => createMockDefaultActionResult(),
+        downloadGitHubArchive: downloadGitHubArchiveMock,
+        isArchiveDownloadSupported: vi.fn().mockReturnValue(true),
+        confirmRemoteConfigTrust: vi.fn(),
+        copyOutputToCurrentDirectory: copyOutputToCurrentDirectoryMock,
+        Spinner: MockSpinner,
+      });
+
+      expect(downloadGitHubArchiveMock).not.toHaveBeenCalled();
+      expect(execGitShallowCloneMock).toHaveBeenCalledWith(
+        'https://github.com/owner/repo.git',
+        expect.any(String),
+        'develop',
+        undefined,
+        undefined,
+      );
+    });
+
     test('warns about a path in the URL when the archive download succeeds', async () => {
       const downloadGitHubArchiveMock = vi.fn(async () => {});
 

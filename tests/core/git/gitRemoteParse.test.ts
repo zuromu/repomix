@@ -384,6 +384,11 @@ describe('remoteAction functions', () => {
       });
     });
 
+    test('should skip archive info for blob and raw URLs so HEAD is not packed', () => {
+      expect(parseGitHubRepoInfo('https://github.com/yamadashy/repomix/blob/develop/src/index.ts')).toBeNull();
+      expect(parseGitHubRepoInfo('https://github.com/yamadashy/repomix/raw/develop/src/index.ts')).toBeNull();
+    });
+
     test('should reject malicious URLs with github.com in path or query', () => {
       // Malicious URLs that should not be treated as GitHub repositories
       expect(parseGitHubRepoInfo('https://evil.com/github.com/user/repo')).toBeNull();
