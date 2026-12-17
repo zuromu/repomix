@@ -4,7 +4,7 @@ import { logger } from '../../shared/logger.js';
 import { getProcessConcurrency, initTaskRunner } from '../../shared/processConcurrency.js';
 import type { RepomixProgressCallback } from '../../shared/types.js';
 import { type FileInclusionLevel, resolveFileLevel } from './fileLevelResolve.js';
-import { type FileManipulator, getFileManipulator } from './fileManipulate.js';
+import { type FileManipulator, getFileManipulator, removeEmptyLines } from './fileManipulate.js';
 import type { ProcessedFile, RawFile } from './fileTypes.js';
 import { truncateBase64Content } from './truncateBase64.js';
 import type { FileProcessTask } from './workers/fileProcessWorker.js';
@@ -58,7 +58,7 @@ export const applyLightweightTransforms = (
   files: ProcessedFile[],
   config: RepomixConfigMerged,
   progressCallback: RepomixProgressCallback,
-  deps: { getFileManipulator: GetFileManipulator },
+  _deps: { getFileManipulator: GetFileManipulator },
   // Optional precomputed inclusion levels keyed by file path. When provided,
   // the showLineNumbers guard reuses them instead of recomputing via
   // resolveFileLevel; callers without the map fall back to recomputing.
@@ -76,10 +76,7 @@ export const applyLightweightTransforms = (
     }
 
     if (config.output.removeEmptyLines) {
-      const manipulator = deps.getFileManipulator(file.path);
-      if (manipulator) {
-        content = manipulator.removeEmptyLines(content);
-      }
+      content = removeEmptyLines(content);
     }
 
     content = content.trim();
